@@ -12,7 +12,7 @@ from app.ai.providers.github_app import GitHubAppClient
 from app.ai.providers.private_guides import BoundedGuideGenerator
 from app.ai.resources import AIResources, AITransportFactory, EmbeddingTransportFactory
 from app.ai.support_diagnostics import record_support_runtime
-from app.api.custom_lessons_runtime import build_custom_lessons
+from app.api.custom_lessons_runtime import CustomLessonRuntime, build_custom_lessons
 from app.api.v1.accounts import router as account_router
 from app.api.v1.custom_lessons import router as custom_lessons_router
 from app.api.v1.feedback import router as feedback_router
@@ -27,8 +27,10 @@ from app.api.v1.router import router
 from app.api.v1.support import router as support_router
 from app.api.v1.tutoring import router as tutor_router
 from app.auth.jwt import JwtVerifier
+from app.auth.workload_ingress import AuthenticatedIngressMiddleware, WorkloadVerifier
 from app.core.accounting_settings import AccountingSettings
 from app.core.ai_settings import AIClientSettings
+from app.core.cors_errors import AllowedOriginErrorCORSMiddleware
 from app.core.custom_lesson_settings import CustomLessonSettings
 from app.core.embedding_settings import EmbeddingSettings
 from app.core.errors import register_error_handlers
@@ -36,8 +38,11 @@ from app.core.feedback_middleware import FeedbackSecurityMiddleware
 from app.core.feedback_settings import FeedbackSettings
 from app.core.github_settings import GitHubSettings, load_github_env_file
 from app.core.https_middleware import ProductionHTTPSMiddleware
+from app.core.ingress_settings import IngressSettings
 from app.core.logging import create_logger
 from app.core.middleware import RequestContextMiddleware, RequestLimitsMiddleware
+from app.core.render_edge_middleware import RenderEdgeSchemeMiddleware
+from app.core.render_edge_settings import RenderEdgeSettings
 from app.core.retrieval_settings import RetrievalSettings
 from app.core.settings import Settings
 from app.core.support_settings import SupportSettings
@@ -90,9 +95,25 @@ def create_app(
     retrieval_settings: RetrievalSettings | None = None,
     github_settings: GitHubSettings | None = None,
     custom_lesson_settings: CustomLessonSettings | None = None,
+    render_edge_settings: RenderEdgeSettings | None = None,
+    ingress_settings: IngressSettings | None = None,
+    workload_verifier: WorkloadVerifier | None = None,
 ) -> FastAPI:
     config = settings if settings is not None else Settings()
     logger = create_logger(config.log_level)
+    render_edge_config = render_edge_settings or RenderEdgeSettings(_env_file=None)
+    render_edge_config.validate_environment(config.environment)
+    ingress_config = (
+        IngressSettings.model_validate(ingress_settings.model_dump(warnings=False))
+        if ingress_settings is not None
+        else IngressSettings(_env_file=None)
+    )
+    ingress_config.validate_deployment(config.environment, render_edge_config.mode)
+    if workload_verifier is not None and (
+        ingress_config.mode == "disabled"
+        or workload_verifier.config != ingress_config.verifier_config()
+    ):
+        raise ValueError("Workload verifier must match enabled pinned ingress")
     ai_config = ai_settings if ai_settings is not None else AIClientSettings(_env_file=None)
     accounting_config = accounting_settings or AccountingSettings(_env_file=None)
     embedding_config = embedding_settings or EmbeddingSettings(_env_file=None)
@@ -226,16 +247,32 @@ def create_app(
     owned_verifier = JwtVerifier(config) if jwt_verifier is None else None
     verifier_owners = 0
     verifier_lock = RLock()
+    owned_workload = (
+        WorkloadVerifier(
+            ingress_config.verifier_config(),
+            async_timeout_seconds=ingress_config.verification_timeout_seconds,
+        )
+        if ingress_config.mode != "disabled" and workload_verifier is None
+        else None
+    )
+    workload_lock = RLock()
+    # Active lifespans stop admission; retained owners keep actual cleanup alive.
+    # Keys are actual verifier objects, so deferred old cleanup cannot close a
+    # replacement created by a subsequent lifespan.
+    workload_active: dict[WorkloadVerifier, int] = {}
+    workload_retained: dict[WorkloadVerifier, int] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        nonlocal owned_verifier, verifier_owners
+        nonlocal owned_verifier, verifier_owners, owned_workload
         resource: Database | None = None
         ai: AIResources | None = None
         operations: list[FeedbackOperations] = []
         ingress_jobs: SharedIngressJobs | None = None
         verifier_acquired = False
+        lifecycle_workload: WorkloadVerifier | None = None
         github_client: GitHubAppClient | None = None
+        custom_runtime: CustomLessonRuntime | None = None
         try:
             with verifier_lock:
                 if owned_verifier is not None:
@@ -244,6 +281,21 @@ def create_app(
                         app.state.jwt_verifier = owned_verifier
                     verifier_owners += 1
                     verifier_acquired = True
+            with workload_lock:
+                if owned_workload is not None and app.state.workload_verifier is owned_workload:
+                    if owned_workload.closed:
+                        owned_workload = WorkloadVerifier(
+                            ingress_config.verifier_config(),
+                            async_timeout_seconds=ingress_config.verification_timeout_seconds,
+                        )
+                        app.state.workload_verifier = owned_workload
+                    lifecycle_workload = owned_workload
+                    workload_active[lifecycle_workload] = (
+                        workload_active.get(lifecycle_workload, 0) + 1
+                    )
+                    workload_retained[lifecycle_workload] = (
+                        workload_retained.get(lifecycle_workload, 0) + 1
+                    )
             resource = database if database is not None else Database(config)
             app.state.database = resource
             controls = SqlAIControls(resource) if accounting_config.mode == "durable" else None
@@ -361,34 +413,44 @@ def create_app(
                 ),
             )
             # Learner-requested lessons: own client over the same transport and ledger.
-            app.state.custom_lessons = build_custom_lessons(
+            custom_runtime = build_custom_lessons(
                 resource, ai, custom_lesson_config, clock, app.state.logger
             )
+            app.state.custom_lessons = custom_runtime
             yield
         finally:
-            custom_lessons = getattr(app.state, "custom_lessons", None)
-            if custom_lessons is not None:
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(custom_lessons.close)
-                app.state.custom_lessons = None
+            if custom_runtime is not None:
+                custom_runtime.stop_admission()
+                if getattr(app.state, "custom_lessons", None) is custom_runtime:
+                    app.state.custom_lessons = None
             for operation in operations:
                 operation.close()
             if ingress_jobs is not None:
                 ingress_jobs.close()
             if ai is not None:
                 ai.stop_admission()
+            with workload_lock:
+                if lifecycle_workload is not None:
+                    workload_active[lifecycle_workload] -= 1
+                    if workload_active[lifecycle_workload] == 0:
+                        del workload_active[lifecycle_workload]
+                        lifecycle_workload.stop_admission()
 
             def dispose() -> None:
                 nonlocal verifier_owners
                 try:
-                    if ai is not None:
-                        ai.close()
+                    if custom_runtime is not None:
+                        custom_runtime.close(timeout=0)
                 finally:
                     try:
-                        if github_client is not None:
-                            github_client.close()
+                        if ai is not None:
+                            ai.close()
                     finally:
-                        dispose_verifier()
+                        try:
+                            if github_client is not None:
+                                github_client.close()
+                        finally:
+                            dispose_verifier()
 
             def dispose_verifier() -> None:
                 nonlocal verifier_owners
@@ -400,8 +462,16 @@ def create_app(
                             if verifier_owners == 0:
                                 owned_verifier.close()
                 finally:
-                    if database is None and resource is not None:
-                        resource.dispose()
+                    try:
+                        with workload_lock:
+                            if lifecycle_workload is not None:
+                                workload_retained[lifecycle_workload] -= 1
+                                if workload_retained[lifecycle_workload] == 0:
+                                    del workload_retained[lifecycle_workload]
+                                    lifecycle_workload.close()
+                    finally:
+                        if database is None and resource is not None:
+                            resource.dispose()
 
             # ASGI cancellation does not mean its abandoned sync worker stopped.
             # Keep the DB/AI alive through fresh final authorization and readback.
@@ -414,6 +484,10 @@ def create_app(
                     drained = await anyio.to_thread.run_sync(
                         ingress_jobs.wait_for_idle, max(0, grace_end - time.monotonic())
                     )
+                if drained and custom_runtime is not None:
+                    drained = await anyio.to_thread.run_sync(
+                        custom_runtime.wait_for_idle, max(0, grace_end - time.monotonic())
+                    )
                 if drained and ai is not None:
                     drained = await anyio.to_thread.run_sync(
                         ai.wait_for_idle, max(0, grace_end - time.monotonic())
@@ -421,6 +495,10 @@ def create_app(
                 if drained and owned_verifier is not None:
                     drained = await anyio.to_thread.run_sync(
                         owned_verifier.wait_for_idle, max(0, grace_end - time.monotonic())
+                    )
+                if drained and lifecycle_workload is not None:
+                    drained = await anyio.to_thread.run_sync(
+                        lifecycle_workload.wait_for_idle, max(0, grace_end - time.monotonic())
                     )
                 if drained:
                     await anyio.to_thread.run_sync(dispose)
@@ -434,10 +512,14 @@ def create_app(
                         _drain_operations(tuple(operations), None)
                         if ingress_jobs is not None:
                             ingress_jobs.wait_for_idle(None)
+                        if custom_runtime is not None:
+                            custom_runtime.wait_for_idle(None)
                         if ai is not None:
                             ai.wait_for_idle(None)
                         if owned_verifier is not None:
                             owned_verifier.wait_for_idle(None)
+                        if lifecycle_workload is not None:
+                            lifecycle_workload.wait_for_idle(None)
                         try:
                             dispose()
                         except Exception:
@@ -449,6 +531,11 @@ def create_app(
 
     app = FastAPI(title="Trace API", version="0.1.0", lifespan=lifespan)
     app.state.settings = config
+    app.state.render_edge_settings = render_edge_config
+    app.state.ingress_settings = ingress_config
+    app.state.workload_verifier = (
+        workload_verifier if workload_verifier is not None else owned_workload
+    )
     app.state.ai_settings = ai_config
     app.state.feedback_settings = feedback_config
     app.state.tutor_settings = tutor_config
@@ -584,5 +671,14 @@ def create_app(
     )
     if config.environment == "production":
         app.add_middleware(ProductionHTTPSMiddleware)
+    if render_edge_config.mode == "enabled":
+        app.add_middleware(RenderEdgeSchemeMiddleware, settings=render_edge_config, logger=logger)
+    if ingress_config.mode != "disabled":
+        app.add_middleware(
+            AuthenticatedIngressMiddleware,
+            verifier_factory=lambda: app.state.workload_verifier,
+            required=ingress_config.mode == "required",
+        )
+    app.add_middleware(AllowedOriginErrorCORSMiddleware, allowed_origins=config.cors_origins)
     app.add_middleware(RequestContextMiddleware, logger=logger)
     return app
